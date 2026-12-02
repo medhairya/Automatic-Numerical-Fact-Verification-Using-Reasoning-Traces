@@ -1,0 +1,808 @@
+\documentclass[conference,10pt]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+
+\definecolor{cblue}{HTML}{257de0}
+\definecolor{corange}{HTML}{f47230}
+\definecolor{caqua}{HTML}{00b894}
+\definecolor{boxbg}{HTML}{f2f6fb}
+\definecolor{ink2}{HTML}{444444}
+\newtheorem{proposition}{Proposition}
+\newcommand{\best}[1]{\textbf{#1}}
+\newcommand{\storybox}[2]{\par\smallskip\noindent\colorbox{boxbg}{\parbox{\dimexpr\columnwidth-2\fboxsep\relax}{\small\textbf{#1}\quad #2}}\par\smallskip}
+\renewcommand{\arraystretch}{1.08}
+
+\begin{document}
+
+\title{From Trace Votes to Trace Budgets: Lightweight Verification, Ranking, and Adaptive Stopping for Numerical Claims}
+
+\author{\IEEEauthorblockN{Dhairya Patel}
+\IEEEauthorblockA{MTech ICT -- Machine Learning\\
+Dhirubhai Ambani University}}
+
+\maketitle
+
+\begin{abstract}
+Numerical claims (statements built around a statistic, a count, a date or a comparison) are hard to fact-check automatically, because their truth depends on exact arithmetic over evidence, not on wording. In the CLEF CheckThat!\ 2026 numerical-claim task, every claim arrives with retrieved evidence and up to 20 reasoning traces sampled from a large language model (LLM), each ending in its own verdict. This report tells the full story of one year of work on that setting, in English, Arabic and Spanish. We ask three questions. \emph{(i) Verdict:} can a cheap embedding-based model turn the traces into a correct label without further LLM calls? \emph{(ii) Ranking:} which five traces should be shown first? \emph{(iii) Budget:} how many traces does a claim actually need? For ranking we prove that expected Recall@5 is maximised by ordering verdict groups by $p_v/n_v$ (the probability that a verdict is correct divided by the number of traces carrying it). This simple rule reaches 90--99\% of the oracle ceiling and is above the leaderboard leader in all three languages. For verdicts we found that the English test set lives in a different regime from training (median evidence of 1{,}610 vs.\ 80 words; per-trace accuracy 0.76 vs.\ 0.48), which made validation-based model selection unreliable. This led us to a shift-aware linear classifier (v1) and its ablation-driven successor (v2), which reaches Macro-F1 0.616 in English (majority vote 0.595), 0.913/0.897 in Arabic (original/deduplicated training data) and 0.673 in Spanish, with zero LLM calls. A commercial decision model, Gemini Decision-1, reaches 0.645 when it reads only the evidence but drops to 0.618 when it also reads the traces. For the budget we compare six stopping rules (fixed $K$, oracle, lead by $m$, Beta stopping, hybrid and margin stopping). Beta stopping reproduces the 20-trace vote on 99.8\% of English claims with 5.7 traces on average (a 3.5$\times$ saving), and the hybrid keeps the v2 classifier's accuracy (0.616 vs.\ 0.618) at the same cost.
+\end{abstract}
+
+\begin{IEEEkeywords}
+numerical fact-checking, reasoning traces, self-consistency, learning to rank, Recall@5, distribution shift, adaptive stopping, text embeddings
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+A large share of online misinformation hides behind numbers. A figure makes a statement sound more precise than it may be (the \emph{numeric-truth effect} \cite{sagara2009}), and checking it needs two things: the right evidence, and quantitative reasoning over that evidence \cite{venktesh2024quantemp}. Classical fact-checking pipelines retrieve evidence and then run an entailment classifier \cite{thorne2018fever,guo2022survey}. Modern ones ask an LLM to reason step by step (chain-of-thought \cite{wei2022cot}), often several times, and take the majority answer (self-consistency \cite{wang2023sc}). Every sample is an LLM call. Richer systems then call another LLM to judge the samples \cite{cobbe2021verifiers,lightman2024verify,zheng2023judge}, which adds even more cost.
+
+\textbf{Our setting.} In Task~2 of the CLEF CheckThat!\ 2026 lab \cite{clef2026overview,clef2026lab}, every numerical claim already comes with evidence passages and 15--20 pre-generated reasoning traces, each ending in a verdict (True, False or Conflicting). A system must (a) predict the claim's label and (b) rank the traces so that the useful ones come first. The official score is the mean of Macro-F1 and Recall@5. The traces are a by-product of an LLM that has already been paid for. \emph{How much can we extract from them without calling an LLM again?}
+
+\textbf{The story in this report.} Our work went through five stages, and each stage was triggered by a finding from the previous one (Fig.~\ref{fig:timeline}).
+\begin{enumerate}
+\item \emph{Phase 1 (submitted report).} General-purpose embeddings and clustering cannot separate the three labels; verdict-derived features matter most; traces should be \emph{ranked}, not averaged.
+\item \emph{ECIR pipeline.} An attention-pooling MLP verifier and a group-level trace ranker built on one embedding pass. Its ranking rule, $p_v/n_v$, is provably optimal for Recall@5.
+\item \emph{The shift problem.} When the verifier is selected honestly on validation, it collapses on English test (Macro-F1 0.494), because the English test set comes from a different regime.
+\item \emph{v1 and v2.} A shift-aware linear classifier (v1), then a controlled ablation that adds back the useful parts of the MLP (v2). We compare both with Gemini Decision-1, an LLM that returns calibrated probabilities.
+\item \emph{Trace budgets.} Since accuracy is flat after a few traces, we study six stopping rules that decide, claim by claim, when to stop reading traces.
+\end{enumerate}
+
+\textbf{Contributions.} (1) A proof and an easy-to-follow explanation that Recall@5 over verdict-labelled traces is maximised by ranking verdict groups by $p_v/n_v$, plus evidence that per-trace scorers (cosine similarity, LLM trace scores) cannot reach this optimum. (2) A diagnosis of the train--test regime shift in the English data and a shift-aware classifier (v1, v2) that is robust to it, evaluated with bootstrap confidence intervals on three languages and two training-data settings. (3) A head-to-head comparison with a commercial LLM decision model. (4) A study of six stopping rules showing that 3--3.5$\times$ fewer traces give the same result. Code: \url{https://github.com/medhairya/Fact-Checking-Numerical-Claim}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  stage/.style={draw=cblue!70, fill=cblue!6, rounded corners=2pt, minimum width=0.94\columnwidth, align=left, inner sep=3pt, font=\scriptsize, text width=0.9\columnwidth},
+  arr/.style={-{Stealth[length=4pt]}, thick, ink2}, node distance=3.2mm]
+\node[stage] (s1) {\textbf{1. Phase 1 (Jun--Jul):} bge embeddings, clustering, MLP/XGBoost. \emph{Finding:} labels do not cluster; verdict features dominate $\rightarrow$ rank traces.};
+\node[stage, below=of s1] (s2) {\textbf{2. ECIR pipeline (Aug--Oct):} Qwen3-Emb-8B, attention MLP verifier, $p_v/n_v$ ranker. \emph{Finding:} Recall@5 above leaderboard \#1; AR Macro-F1 0.977.};
+\node[stage, below=of s2] (s3) {\textbf{3. Shift diagnosis (Nov):} honest (validation) model selection gives EN 0.494. \emph{Finding:} EN test evidence is 20$\times$ longer, traces far more reliable.};
+\node[stage, below=of s3, draw=corange!80, fill=corange!7] (s4) {\textbf{4. v1 $\rightarrow$ v2 (Nov):} shift-aware linear classifier, then controlled ablation; Gemini Decision-1 as LLM reference. \emph{Finding:} EN 0.616 with zero LLM calls.};
+\node[stage, below=of s4, draw=caqua!80, fill=caqua!7] (s5) {\textbf{5. Trace budgets (Nov):} fixed $K$, oracle, lead-$m$, Beta, hybrid, margin. \emph{Finding:} $\approx$6 of 20 traces suffice.};
+\foreach \a/\b in {s1/s2,s2/s3,s3/s4,s4/s5} \draw[arr] (\a) -- (\b);
+\end{tikzpicture}
+\caption{The research story. Each stage was started by the finding of the stage above it.}
+\label{fig:timeline}
+\end{figure}
+
+\section{Task, Data and Evaluation}
+\label{sec:task}
+
+\subsection{Task definition}
+Each claim $c$ comes with evidence passages $E$ and $n\le 20$ reasoning traces $T=\{t_1,\dots,t_n\}$. Each trace $t_j$ ends with a verdict $v_j$. The gold label $y$ is in $\mathcal{Y}=\{\text{True},\text{False},\text{Conflicting}\}$ for English and Spanish, and in $\{\text{True},\text{False}\}$ for Arabic. Given $(c,E,T)$, a system outputs a label $\hat y$ and an ordering of $T$.
+
+\subsection{Datasets}
+Table~\ref{tab:data} summarises the three languages. Two facts shape the whole report. First, \textbf{the English test set is unlike English training data}: test claims come with a median of 7 evidence passages (1{,}610 words) instead of 3 (80 words), and test traces are correct far more often (Fig.~\ref{fig:shift}). Second, \textbf{Arabic and Spanish test claims leak}: 193 of 511 Arabic test rows (38\%) appear word for word in training or validation, and 116 repeat inside the test set itself. We therefore report two settings. \emph{Original} uses the released splits, so numbers are comparable with the leaderboard. \emph{Dedup} keeps the official test set unchanged but removes every test claim (and repeated claims) from training and validation (Arabic train/val 2{,}391/564, Spanish 2{,}025/505).
+
+\begin{table}[t]
+\centering
+\caption{Data per language and split: claims and gold-label counts (True / False / Conflicting), median evidence words, and per-trace accuracy (share of traces whose verdict equals the gold label).}
+\label{tab:data}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+Lang. & Split & Claims & T & F & C & Ev.\ words & Trace acc.\\
+\midrule
+\multirow{3}{*}{EN} & train & 6{,}400 & 1{,}175 & 3{,}717 & 1{,}508 & 80 & 0.480\\
+ & val & 1{,}600 & 304 & 913 & 383 & 108 & 0.492\\
+ & test & 2{,}558 & 520 & 1{,}783 & 255 & \textbf{1{,}610} & \textbf{0.764}\\
+\midrule
+\multirow{3}{*}{AR} & train & 2{,}608 & 1{,}164 & 1{,}444 & -- & 131 & 0.694\\
+ & val & 652 & 291 & 361 & -- & 130 & 0.697\\
+ & test & 511 & 193 & 318 & -- & 119 & 0.677\\
+\midrule
+\multirow{3}{*}{ES} & train & 2{,}246 & 152 & 1{,}888 & 206 & 707 & 0.650\\
+ & val & 562 & 38 & 473 & 51 & 722 & 0.634\\
+ & test & 1{,}164 & 155 & 837 & 172 & 1{,}770 & 0.721\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_shift.pdf}
+\caption{The train--test regime shift. (a) English and Spanish test claims carry far more evidence than training claims. (b) English test traces are right 76\% of the time, train traces only 48\%. (c) When all traces say ``True'', the claim is really True only 32\% of the time in English training data but 82\% of the time in test, so a model that learns ``distrust unanimous True'' from training is wrong on test. Arabic is stable on all three measures.}
+\label{fig:shift}
+\end{figure*}
+
+\subsection{Metrics, explained}
+\textbf{Macro-F1.} For each class $c$, with TP, FP and FN the true positives, false positives and false negatives,
+\begin{equation}
+F1_c=\frac{2\,\mathrm{TP}_c}{2\,\mathrm{TP}_c+\mathrm{FP}_c+\mathrm{FN}_c},\qquad
+\text{Macro-F1}=\frac{1}{|\mathcal{Y}|}\sum_{c\in\mathcal{Y}}F1_c .
+\end{equation}
+Every class counts equally, so the rare Conflicting class (10\% of English test) matters as much as False (70\%).
+
+\textbf{Recall@5.} A trace is \emph{relevant} when its verdict equals the gold label. With $R=\{t_j: v_j=y\}$ the relevant traces,
+\begin{equation}
+\text{Recall@5}(c)=\frac{|\{\text{relevant traces in the top 5}\}|}{|R|},
+\end{equation}
+and 0 when $R$ is empty. The score is the mean over claims. Because $|R|$ can be 20 while only 5 slots exist, even a perfect ranker scores only $5/20=0.25$ on a claim whose 20 traces are all correct. This is why the best achievable (oracle) Recall@5 is only 0.282 (EN), 0.343 (AR) and 0.322 (ES).
+
+\textbf{Uncertainty.} Every interval in this report is a 95\% bootstrap interval over test claims (2{,}000 resamples \cite{efron1993bootstrap}). A difference ``vs.\ X'' is \emph{paired}: both systems are scored on the same resampled claims, so the interval reflects only their disagreement. We call a difference significant when its interval excludes zero.
+
+\section{Related Work}
+\textbf{Sampling many reasoning paths.} Self-consistency \cite{wang2023sc} samples several chain-of-thought paths and takes the majority answer, with large gains on arithmetic benchmarks. Ranked-voting self-consistency \cite{wang2025ranked} lets every path rank candidate answers and aggregates with Borda, instant-runoff or reciprocal-rank voting. Both treat paths as votes. We instead learn from the votes, the trace text and the claim.
+
+\textbf{Verifiers and LLM judges.} Outcome and process verifiers \cite{cobbe2021verifiers,lightman2024verify} and LLM-as-a-judge \cite{zheng2023judge} score each sample with another model. In CheckThat!\ 2026 the strongest teams fine-tuned 3B--8B LLMs to score every trace \cite{gipplab2026,verifind2026} or combined rankers with a 27B judge \cite{checkmates2026,dsgt2026}. We use one embedding pass and linear models.
+
+\textbf{Ranking with correlated relevance.} The probability ranking principle \cite{robertson1977prp} orders documents by their own probability of relevance. It is known to be suboptimal when relevance is correlated \cite{gordon1992prp,chen2006lessismore,wang2009portfolio}. Here relevance is \emph{perfectly} correlated inside a verdict group, which is why a group-level rule wins. Our rule is a plug-in Bayes-optimal top-$k$ ranker \cite{cossock2008subset,xia2009topk}.
+
+\textbf{Adaptive sampling budgets.} Adaptive-Consistency \cite{aggarwal2023adaptive} stops sampling once a Beta posterior says the leading answer is unlikely to change, saving up to 7.9$\times$ samples. We apply it, and five other rules, to pre-generated traces and to a trained classifier.
+
+\textbf{Distribution shift.} Importance weighting by $p_\text{test}(x)/p_\text{train}(x)$ corrects covariate shift \cite{shimodaira2000}. EM-based prior correction handles label shift \cite{saerens2002}. Both appear in our ranker experiments.
+
+\section{Where We Started: Phase 1 in Brief}
+The first phase (submitted report) embedded 6{,}469 claims and 128{,}085 traces with \texttt{bge-large-en-v1.5} \cite{xiao2023cpack}. Three results set the direction for everything that follows. (a) \emph{No label structure in generic embeddings:} K-Means on SVD projections of F2LLM-v2-4B and Qwen3-Embedding-8B embeddings gave ARI $<0.09$ and NMI $<0.09$ for every dimensionality. (b) \emph{Verdict features dominate:} in a feature ablation, removing the seven verdict statistics was the single most harmful change, while claim, attention and disagreement features mattered less. (c) \emph{Not every trace is equally reliable:} the report closed by proposing to \emph{rank} traces instead of averaging them. Stages 2--5 below follow from these three points.
+
+\section{Stage 2: The ECIR Pipeline}
+\label{sec:ecir}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  blk/.style={draw=ink2, rounded corners=2pt, align=center, inner sep=4pt, fill=white},
+  inp/.style={blk, fill=gray!8, text width=2.3cm},
+  emb/.style={blk, fill=cblue!10, draw=cblue, text width=2.6cm},
+  ver/.style={blk, fill=corange!10, draw=corange, text width=4.2cm},
+  rnk/.style={blk, fill=cblue!6, draw=cblue!80, text width=4.2cm},
+  stp/.style={blk, fill=caqua!10, draw=caqua, text width=3.3cm},
+  ext/.style={blk, dashed, fill=gray!4, text width=4.2cm},
+  arr/.style={-{Stealth[length=4pt]}, ink2, thick}]
+\node[inp] (claim) at (0,1.15) {Claim $c$};
+\node[inp] (ev) at (0,0) {Evidence $E$};
+\node[inp] (tr) at (0,-1.15) {Traces $t_1,\dots,t_{20}$ with verdicts $v_j$};
+\node[emb] (qe) at (3.55,0) {\textbf{Qwen3-Emb-8B}\\(one pass)\\ $e_c,\,e_j\in\mathbb{R}^{4096}$\\[2pt] + evidence length $w$\\ + vote counts $n_v$};
+\node[ext] (gem) at (8.1,2.25) {\textbf{Gemini Decision-1} (reference only)\\ claim + evidence (+ traces) $\Rightarrow p(y)$};
+\node[ver] (v2) at (8.1,0.85) {\textbf{Verifier}: ECIR MLP $\rightarrow$ v1 $\rightarrow$ v2\\ votes $\oplus$ gate $z$ $\oplus$ PCA content\\ $\Rightarrow\ \hat p(y)$ and label $\hat y$};
+\node[rnk] (rk) at (8.1,-0.85) {\textbf{Ranker}: $\hat p_v$ from vote counts (+kNN)\\ order verdict groups by $\hat p_v/n_v$\\ $\Rightarrow$ top-5 traces};
+\node[stp] (st) at (13.4,0) {\textbf{Stopping controller}\\ reads traces one by one:\\ fixed $K$, oracle, lead-$m$,\\ Beta, hybrid, margin\\ $\Rightarrow$ traces needed $\hat K$};
+\draw[arr] (claim.east) -- (qe.west |- claim.east);
+\draw[arr] (ev.east) -- (qe.west);
+\draw[arr] (tr.east) -- (qe.west |- tr.east);
+\draw[arr] (qe.east) -- ++(0.35,0) |- (v2.west);
+\draw[arr] (qe.east) -- ++(0.35,0) |- (rk.west);
+\draw[arr] (v2.east) -- ++(0.3,0) |- ([yshift=3mm]st.west);
+\draw[arr, densely dotted] (rk.east) -- ++(0.3,0) |- ([yshift=-3mm]st.west);
+\draw[arr, dashed] (claim.north) |- (gem.west);
+\end{tikzpicture}
+\caption{The complete pipeline. Claim and traces are embedded once. The verifier (orange) predicts the label and the ranker (blue) orders the traces. The stopping controller (green) decides how many traces to read; the dotted arrow is the alternative $p/n$ reading order tested in Section~\ref{sec:order}. Gemini Decision-1 (dashed) is an external LLM reference, not part of our system. No LLM is called anywhere on the solid path.}
+\label{fig:pipeline}
+\end{figure*}
+
+The ECIR pipeline (Fig.~\ref{fig:pipeline}) replaced \texttt{bge} with Qwen3-Embedding-8B \cite{qwen3emb} ($d=4096$). Every claim and trace is embedded once: $e_c=f(c)$, $e_j=f(t_j)$.
+
+\subsection{Trace-aggregation verifier}
+Traces are zero-padded to $N=20$ and a mask $m_j\in\{0,1\}$ marks the real ones. Additive attention \cite{bahdanau2015} scores each trace and pools them:
+\begin{equation}
+\alpha_j=\frac{m_j\exp\!\big(w^\top\tanh(Ve_j+b)\big)}{\sum_k m_k\exp\!\big(w^\top\tanh(Ve_k+b)\big)},\qquad h_\text{att}=\sum_j\alpha_j e_j .
+\end{equation}
+Here $V\in\mathbb{R}^{256\times4096}$ maps a trace to a hidden vector, $b\in\mathbb{R}^{256}$ is its bias, and $w\in\mathbb{R}^{256}$ turns that vector into one score. The weights $\alpha_j$ are positive and sum to one, so $h_\text{att}$ is a weighted average of the traces. Attention tells us \emph{which} traces matter, but not whether they agree, so a disagreement vector $h_\text{dis}$ holds the masked per-dimension standard deviation of the $e_j$. Seven verdict statistics $s\in\mathbb{R}^7$ describe the votes: the three verdict shares, the share of the most frequent verdict, the number of distinct verdicts, the entropy of the shares, and the number of parsable verdicts. Since $s$ is only 0.06\% of the input, it is widened to 1{,}024 dimensions by cyclic duplication (Dup), an autoencoder (AE, $7{\to}256{\to}1024{\to}256{\to}7$), or a learned projection (Proj). The concatenation $[e_c;h_\text{att};h_\text{dis};\phi(s)]\in\mathbb{R}^{13{,}312}$ feeds an MLP (512--256--128, batch norm, ReLU, dropout 0.3) trained with class-weighted cross-entropy.
+
+\begin{table*}[t]
+\centering
+\caption{ECIR verifier: test Macro-F1 for every feature configuration and verdict expansion, with all 20 traces and with only the top-5 ranked traces (from the submitted paper). ``No Attn.''/``No Disagr.'' remove one block. Bold: the best of each column group. These grid maxima were picked \emph{on the test set}; Section~\ref{sec:shift} shows what happens when the configuration is chosen on validation.}
+\label{tab:ecir}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{ll cccc cccc cccc}
+\toprule
+& & \multicolumn{4}{c}{English (3-way)} & \multicolumn{4}{c}{Arabic, original} & \multicolumn{4}{c}{Arabic, dedup}\\
+\cmidrule(lr){3-6}\cmidrule(lr){7-10}\cmidrule(lr){11-14}
+Traces & Features & Raw-7 & Dup & AE & Proj & Raw-7 & Dup & AE & Proj & Raw-7 & Dup & AE & Proj\\
+\midrule
+\multirow{3}{*}{All 20} & Full & .5075 & .5571 & .5613 & .5733 & .9711 & .9530 & .9550 & .9651 & .9380 & .9423 & .9488 & .9523\\
+ & No Attn. & -- & \best{.5971} & .5779 & .5253 & -- & .9568 & .9588 & \best{.9771} & -- & .9275 & .9339 & .9433\\
+ & No Disagr. & -- & .5810 & .5714 & .5361 & -- & .9450 & .9571 & .9631 & -- & \best{.9543} & .9422 & .9385\\
+\midrule
+\multirow{3}{*}{Top 5} & Full & .5394 & .5366 & .5644 & \best{.5806} & \best{.9651} & .9571 & .9510 & .9570 & .9379 & .9362 & \best{.9422} & .9266\\
+ & No Attn. & -- & .5620 & .5238 & .5595 & -- & .9407 & .9586 & .9647 & -- & .9334 & .9416 & .9392\\
+ & No Disagr. & -- & .5692 & .5711 & .5738 & -- & .9489 & .9430 & .9569 & -- & .9299 & .9177 & .9311\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:ecir} shows two patterns. In English the effect of each block depends on the verdict expansion: removing attention or disagreement \emph{helps} with Dup and AE (best: no attention + Dup, 0.597) but \emph{hurts} with Proj ($-$3.7 to $-$4.8 points). No configuration is consistently best, which was an early sign that the English results were fragile. In Arabic every variant scores 0.93--0.98 on original data, far above the leaderboard's 0.868, and still 0.92--0.95 after deduplication. Keeping only the five best-ranked traces lowers Macro-F1 slightly in most cells, so the ranker is not a substitute for reading all traces when the goal is the label.
+
+\subsection{Leaderboard position}
+Table~\ref{tab:leader} places the pipeline among the top teams. With embeddings only, it ranked third in English and above the Arabic winner, who ran a 3B ranker plus a 27B LLM judge.
+
+\begin{table}[t]
+\centering
+\caption{Official score (mean of Macro-F1 and Recall@5) for our ECIR submission and the top-3 teams \cite{clef2026overview}. Organisers' baseline: 0.4175 (EN), 0.2963 (AR).}
+\label{tab:leader}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llcccc}
+\toprule
+ & System & Backbone & Score & M-F1 & R@5\\
+\midrule
+\multirow{4}{*}{EN} & GippLab (\#1) \cite{gipplab2026} & Llama-3.1-8B QLoRA & 0.4286 & 0.6150 & 0.2421\\
+ & VeriFind (\#2) \cite{verifind2026} & Llama-3.2-3B LoRA & 0.4261 & 0.5988 & 0.2534\\
+ & \textbf{Ours} & embeddings only & 0.4249 & 0.5971 & 0.2527\\
+ & GOS-DSGT (\#3) & n/d & 0.4234 & 0.6002 & 0.2466\\
+\midrule
+\multirow{3}{*}{AR} & \textbf{Ours} & embeddings only & \textbf{0.6585} & 0.9771 & 0.3399\\
+ & \textbf{Ours (dedup)} & embeddings only & 0.6445 & 0.9543 & 0.3348\\
+ & CheckMates (\#1) \cite{checkmates2026} & 3B + 27B judge & 0.6043 & 0.8679 & 0.3406\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Ranking Traces: the $p/n$ Rule}
+\label{sec:pn}
+
+\subsection{The key observation}
+The scorer calls a trace relevant only when its verdict equals the gold label. So two traces with the same verdict are \emph{interchangeable}: whatever one of them earns, the other earns too. This means we should not rank single traces. We should decide \emph{how many slots of the top five} each verdict group gets.
+
+\begin{table}[t]
+\centering
+\caption{Notation for the ranking maths.}
+\label{tab:pnnot}
+\footnotesize
+\begin{tabular}{>{\centering\arraybackslash}p{0.7cm}p{6.8cm}}
+\toprule
+Symbol & What it means\\
+\midrule
+$v$ & a verdict value: True, False or Conflicting\\
+$n_v$ & number of the claim's traces whose verdict is $v$ (group size)\\
+$k_v$ & number of slots in the top five given to group $v$ ($\sum_v k_v=5$, $0\le k_v\le n_v$)\\
+$y$ & the (unknown) gold label\\
+$p_v$ & our estimated probability that the gold label is $v$, $p_v=P(y=v\mid c,T)$\\
+$p_v/n_v$ & the expected Recall@5 earned by \emph{one} slot given to group $v$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The maths, step by step}
+If the gold label is $y$, the relevant traces are exactly the $n_y$ traces of group $y$, and $k_y$ of them sit in the top five. So
+\begin{equation}
+\text{Recall@5}=\frac{k_y}{n_y}.
+\end{equation}
+We do not know $y$, but we have a probability $p_v$ for every possible value. Averaging over these possibilities gives the expected score
+\begin{equation}
+\mathbb{E}[\text{Recall@5}]=\sum_{v:\,n_v>0} p_v\cdot\frac{k_v}{n_v}=\sum_{v} k_v\cdot\underbrace{\frac{p_v}{n_v}}_{\text{value of one slot}} .
+\label{eq:er5}
+\end{equation}
+Read Eq.~(\ref{eq:er5}) as a shopping problem: we have 5 slots to spend, and every slot given to group $v$ buys $p_v/n_v$ expected recall, regardless of the other slots.
+
+\begin{proposition}
+Expected Recall@5 is maximised by filling the five slots with verdict groups in decreasing order of $p_v/n_v$ (taking a whole group before moving to the next, until five slots are used).
+\end{proposition}
+\begin{proof}
+Eq.~(\ref{eq:er5}) is linear in $(k_v)$ with constraints $\sum_v k_v=5$ and $0\le k_v\le n_v$. Moving one slot from a group with a lower value per slot to a group with a higher value per slot that still has room never decreases the objective. Therefore the greedy allocation, which always spends the next slot on the highest remaining $p_v/n_v$, is optimal.
+\end{proof}
+
+\textbf{A worked example.} A claim has 17 False traces and 3 True traces, and our model says $p_\text{False}=0.7$, $p_\text{True}=0.3$.
+\begin{itemize}
+\item \emph{Majority first} (5 False traces): $\mathbb{E}=0.7\cdot\frac{5}{17}=0.206$.
+\item \emph{$p/n$ rule:} one True slot is worth $0.3/3=0.100$ and one False slot $0.7/17=0.041$. Fill all 3 True slots first, then 2 False slots: $\mathbb{E}=0.3\cdot\frac{3}{3}+0.7\cdot\frac{2}{17}=0.382$.
+\end{itemize}
+The $p/n$ order almost doubles the expected score, even though it shows the \emph{minority} verdict first. A slot in a small group recovers a large fraction of that group (1/3 here), while a slot in a large group recovers only 1/17. This is why ranking by each trace's own quality (cosine similarity, a reward model, an LLM trace score) is suboptimal: it ignores group size, which is the probability ranking principle's known failure under correlated relevance \cite{gordon1992prp,chen2006lessismore}. Note also that the trace shown first is often \emph{not} the predicted label. Ranking and verdict prediction are separate decisions.
+
+\subsection{Estimating $p_v$}
+The rule needs calibrated probabilities. We fit a multinomial logistic regression,
+\begin{equation}
+p_v=\frac{\exp(\beta_v^\top x)}{\sum_{u}\exp(\beta_u^\top x)},
+\end{equation}
+where the feature vector $x$ always holds, for each verdict $v$, the share $n_v/n$, $\log(1+n_v)$ and an indicator $\mathbb{1}[n_v=0]$. Optional blocks are a 32-d PCA of the claim embedding, the similarity-weighted labels of the 10 nearest training claims (kNN), and summaries of each verdict group's trace embeddings. A block is kept only if it improves 5-fold cross-validated Recall@5 on train+val. Two more components:
+
+\emph{Exact claim memory.} If a test claim's normalised text occurs in training data with label distribution $q$, we set $p\leftarrow0.9\,q+0.1\,p$. This uses training labels only. It matters for Arabic (49\% of scored test claims) and Spanish (24\%), and does nothing in English, which has no such overlap.
+
+\emph{Covariate-shift weights.} A domain classifier estimates $P(\text{test}\mid x)$, and each training claim gets the weight $\omega(x)=\min\!\big(5,\tfrac{P(\text{test}\mid x)}{P(\text{train}\mid x)}\big)$, normalised to mean 1 \cite{shimodaira2000}. Training claims that look like test claims then count more. Inside a group, traces are ordered by cosine similarity to the group centroid. This order does not change Recall@5, but it puts the most typical trace first for a human reader.
+
+\subsection{Results}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_recall.pdf}
+\caption{Test Recall@5 (all rows) of ranking methods. Per-trace scorers (cosine, Gemini trace scores) stay near the random baseline. Group-level rules climb toward the oracle, and the final $p/n$ ranker is above the leaderboard leader (dotted) in every language.}
+\label{fig:recall}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Test Recall@5 (all rows / claim-deduplicated as in the organisers' scorer). ``Share'' is the final ranker's share of the oracle ceiling.}
+\label{tab:recall}
+\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lccc}
+\toprule
+Method & English & Arabic & Spanish\\
+\midrule
+Random order & .2138 / .2154 & .2156 / .2103 & .2170 / .2170\\
+Majority verdict first & .2043 / .2045 & .1967 / .1950 & .1972 / .1967\\
+Minority verdict first & .2463 / .2514 & .2748 / .2615 & .2762 / .2779\\
+Claim--trace cosine & n/a & .2473 / .2399 & .2161 / .2161\\
+Gemini trace score & .2072 / -- & -- & --\\
+$p/n$, counts only & .2522 / .2612 & .3220 / -- & .2834 / --\\
+$p/n$, + claim memory & .2522 / .2612 & .3250 / .3073 & .3134 / .3160\\
+$p/n$, + CV blocks (ECIR) & .2527 / .2608 & .3399 / .3165 & .3158 / .3185\\
+$p/n$, + shift weights & \textbf{.2552} / .2621 & \textbf{.3419} / .3190 & \textbf{.3155} / .3182\\
+\midrule
+Oracle (gold known) & .2822 / .2886 & .3426 / .3198 & .3224 / .3250\\
+Leaderboard \#1 & .2421 & .3406 & .2946\\
+Share of oracle & 90.4\% & 99.8\% & 97.9\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:recall} and Fig.~\ref{fig:recall} show the ranking results. Three points stand out. (1) The counts-only $p/n$ ranker already beats every per-trace method and the English leader (0.2522 vs.\ 0.2421). (2) Cross-validation selected kNN for every language and never the trace-group block, so the label probability, not trace content, drives the ranking. (3) \emph{A better classifier does not mean a better ranking:} plugging in the MLP's probabilities (79\% accuracy vs.\ 70\% for the counts model) gave 0.2498 vs.\ 0.2522, because both had the same log-loss (0.652 vs.\ 0.653) and the slot allocation changed on only 142 of 2{,}558 claims. What matters for $p/n$ is calibration, not accuracy. The remaining English gap to the oracle splits into 70\% over-hedging (the majority was right but minority traces took slots) and 30\% under-hedging.
+
+\storybox{Caveat.}{Shift weighting was switched on after test results had been seen, because no shift exists inside train+val for cross-validation to detect. The ECIR paper therefore reports the ``+ CV blocks'' row (EN 0.2527), and we list both. The Arabic margin over \#1 (0.0013) is within noise for 511 rows.}
+
+\section{Stage 3: The Shift Problem}
+\label{sec:shift}
+
+The ECIR verifier numbers in Table~\ref{tab:ecir} are the best cells of a grid, and that grid was searched \emph{on the test set}. When we re-ran the English grid on Kaggle (3 seeds) and selected the configuration on validation, as a deployed system would have to, test Macro-F1 fell to \textbf{0.494}, far below the plain majority vote of the traces (0.595). For Arabic, validation selection still gives 0.955 (original) and 0.949 (dedup), so the problem is specific to English.
+
+Fig.~\ref{fig:shift} explains why. English validation looks like training data (3 short evidence passages, traces right about half the time), while English test has 7 long passages and traces that are right 76\% of the time. A model that learns from training data that ``unanimous True votes are usually wrong'' ($P=0.32$) is badly wrong on test, where they are usually right ($P=0.82$). Validation cannot detect this, because it shares the training regime.
+
+We tried two direct fixes, and neither worked. (a) \emph{Fine-tuning} Qwen3-Embedding-0.6B with LoRA on claim + full evidence (5 seeds, both T4 GPUs) reached validation 0.58--0.59 but test only 0.39--0.50. (b) \emph{Re-aggregating} the votes (temperature scaling, margin rules, adaptive stopping on the MLP) gave no gain: no MLP configuration beat the majority vote on test.
+
+\textbf{A hard ceiling.} 56\% of gold-Conflicting English test claims have \emph{zero} Conflicting traces. No aggregator that only reads the trace verdicts can recover them, which caps such models near 0.60--0.61 Macro-F1. Choosing the single best trace per claim with hindsight would reach 0.74, so the missing information is in the claim and evidence, not in better vote counting.
+
+\storybox{Lesson.}{Model selection must be honest (validation only), and the model must be robust to a regime change it cannot see. This motivated a small, linear, vote-anchored design: v1.}
+
+\section{Stage 4a: v1, a Shift-Aware Classifier}
+\label{sec:v1}
+
+\subsection{Design}
+v1 is built on four principles, each a direct answer to Stage 3.
+\begin{enumerate}
+\item \emph{Anchor on the votes.} The majority vote is strong on test. Start from vote features and let other features only correct them.
+\item \emph{Tell the model which regime it is in.} Evidence length is the clearest marker of the shift, so it enters as a \emph{gate} that changes how much the votes are trusted.
+\item \emph{Compress the content.} Claim and trace embeddings are reduced to a few principal components so they cannot dominate.
+\item \emph{Stay linear and deterministic.} Use a class-balanced logistic regression with strong L2 regularisation. There are no seeds and no epochs, so the result does not depend on luck.
+\end{enumerate}
+
+\subsection{Features, one by one}
+For a claim with verdict counts $n_\text{T},n_\text{F},n_\text{C}$ and $n=\sum n_v$:
+\begin{align}
+s_v&=n_v/n &&\text{(vote share of verdict } v\text{)}\\
+H&=-\textstyle\sum_v s_v\log s_v &&\text{(disagreement: 0 if unanimous)}\\
+s_\text{max}&=\max_v s_v &&\text{(strength of the majority)}\\
+z&=\frac{\log(1+w)-\mu_w}{\sigma_w} &&\text{(evidence-length gate)}
+\end{align}
+where $w$ is the total number of evidence words and $\mu_w,\sigma_w$ are the mean and standard deviation of $\log(1+w)$ on \emph{training} claims. On English test $z$ is large and positive (test evidence is long). The full input is
+\begin{multline}
+x=\big[\,s,\;H,\;s_\text{max},\;z,\;z\cdot(s,H),\\
+\text{PCA}_{64}(e_c),\;\text{PCA}_{64}(\bar e_t)\,\big],
+\label{eq:v1}
+\end{multline}
+with $\bar e_t$ the mean trace embedding. The product $z\cdot s_\text{T}$ is the key term. Its weight lets the model learn ``a True vote share counts \emph{more} when the evidence is long''. A plain model has a single weight for $s_\text{T}$ and cannot express this. The classifier is
+\begin{equation}
+\hat p(y=c\mid x)=\operatorname{softmax}(Wx+b)_c ,
+\end{equation}
+trained with class weights $N/(|\mathcal{Y}|\,N_c)$ (rare classes count more) and the regularisation strength $C\in\{0.001,0.01,0.1,1\}$ chosen on validation.
+
+\subsection{Results}
+\begin{table}[t]
+\centering
+\caption{v1 ablation, English test ($C$ chosen on validation). $\Delta$: paired difference to the majority vote with 95\% interval. The gate is what lets the content help.}
+\label{tab:v1}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lccc}
+\toprule
+Model & Val F1 & Test F1 [95\% CI] & $\Delta$ vs.\ vote\\
+\midrule
+Majority vote of traces & .470 & .595 [.573, .617] & --\\
+Votes only (LR) & .463 & .594 [.573, .615] & $-$.001 [$-$.011, .008]\\
+Votes + gate & .466 & .594 [.573, .613] & $-$.002 [$-$.013, .010]\\
+Votes + content (no gate) & .567 & .557 [.536, .578] & $-$.038 [$-$.063, $-$.013]\\
+\textbf{Votes + gate + content (v1)} & .568 & \textbf{.603} [.583, .624] & +.008 [$-$.012, .026]\\
+\quad claim only & .578 & .584 [.565, .604] & $-$.011 [$-$.031, .009]\\
+\quad traces only & .544 & .590 [.569, .611] & $-$.005 [$-$.025, .015]\\
+\quad + claim--evidence vector & .574 & .593 [.574, .614] & $-$.002 [$-$.022, .018]\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:v1} tells a clear story. Content without the gate \emph{hurts} significantly ($-$0.038): the model learns training-regime habits that fail on test. With the gate, the same content helps, and v1 reaches 0.603, the first honestly selected English model to beat the vote. A frozen claim+evidence embedding adds nothing. v1 also transfers: in Arabic it reaches 0.888 (original) and 0.882 (dedup) against a vote of 0.726, and in Spanish 0.670 against 0.574 (Table~\ref{tab:v2lang}).
+
+\section{Stage 4b: From v1 to v2}
+\label{sec:v2}
+
+\subsection{Why we built v2}
+v1 deliberately left out everything that was not needed, and that raised three open questions. (1) PCA-64 was an arbitrary size. (2) The ECIR MLP had shown that \emph{widening} the 5--7 verdict numbers (Dup/AE/Proj) helps, and v1 fed them raw. (3) The ECIR MLP's most useful block in English was \emph{disagreement} (trace-embedding spread), and v1 dropped it. Also, v1's gain over the vote (+0.008) was not significant. v2 answers these questions with a \emph{controlled ablation}: each change is added alone, and the winner of each step (on validation) is carried forward. A fourth change was also tested, the vote margin $s_{(1)}-s_{(2)}$ (top share minus second share), both as a feature and as a decision rule (``predict Conflicting if the classifier's margin is below $\tau$'').
+
+\subsection{The ablation}
+\begin{table}[t]
+\centering
+\caption{v2 ablation, English. Each step changes one thing. AE/Proj rows are means over 3 seeds. ``AUROC'': how well the output margin $\hat p_{(1)}-\hat p_{(2)}$ separates wrong from right predictions.}
+\label{tab:v2}
+\footnotesize
+\setlength{\tabcolsep}{2.3pt}
+\begin{tabular}{llcccc}
+\toprule
+Step & Variant & Val & Test & Test CI & AUROC\\
+\midrule
+\multirow{4}{*}{1 PCA} & PCA-64 (=v1 + raw) & .574 & .605 & [.585, .626] & .726\\
+ & \textbf{PCA-128} & \textbf{.583} & .611 & [.590, .633] & .741\\
+ & PCA-256 & .582 & .607 & [.585, .628] & .719\\
+ & PCA-512 & .572 & .592 & [.570, .614] & .743\\
+\midrule
+\multirow{3}{*}{2 Verdict} & Dup-1024 & .584 & .602 & [.581, .623] & .750\\
+ & \textbf{AE-1024 (v2)} & .581 & \textbf{.616} & [.594, .639] & .738\\
+ & Proj-1024 & .581 & .613 & [.594, .639] & .733\\
+\midrule
+3 Disagr. & + trace std (PCA) & .591 & .603 & [.582, .624] & .742\\
+4 Margin & + vote margin & .583 & .611 & [.590, .632] & .741\\
+3+4 & both & .592 & .605 & [.583, .627] & .742\\
+\midrule
+\multirow{3}{*}{All} & all, Dup & .590 & .593 & [.571, .614] & .764\\
+ & all, AE & .591 & .598 & [.579, .622] & .755\\
+ & all, Proj & .589 & .594 & [.574, .617] & .751\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_v2_ablation.pdf}
+\caption{Validation vs.\ test Macro-F1 for every v2 ablation variant (English). Under no shift the points would lie on a rising line. Here they do not: the variants with the \emph{highest} validation score (disagreement, ``all'') are among the \emph{lowest} on test.}
+\label{fig:v2abl}
+\end{figure}
+
+Table~\ref{tab:v2} and Fig.~\ref{fig:v2abl} give the results:
+\begin{itemize}
+\item \textbf{PCA-128} wins step 1 on validation and on test.
+\item \textbf{The AE-widened verdict block} gives the best test score (0.616, $+0.020$ over the vote with interval $[-0.001,+0.043]$, just touching zero). The autoencoder is trained on training claims only, to reconstruct the 5-d vote vector through a 1{,}024-d code.
+\item \textbf{Disagreement and margin were dropped.} They raise validation (0.591--0.592) but lower test (0.603--0.605). This is the shift again: on validation, trace spread signals a hard claim, but on test the traces are more reliable, so the signal misleads.
+\item \textbf{The margin decision rule} (``Conflicting if unsure'') did not help either. Its best threshold on validation gives 0.608 for AE.
+\item \textbf{The output margin is a good error detector:} AUROC 0.74 in English, 0.85 Arabic, 0.77 Spanish. We use this later for margin stopping.
+\end{itemize}
+
+\textbf{The final v2} is therefore
+\begin{multline}
+x_\text{v2}=\big[\,\text{AE}_{1024}(s,H,s_\text{max}),\;z,\;z\cdot(s,H),\\
+\text{PCA}_{128}(e_c),\;\text{PCA}_{128}(\bar e_t)\,\big]
+\end{multline}
+with the same class-balanced logistic regression as v1.
+
+\storybox{Honesty note.}{On validation, Dup-1024 (0.584) was 0.002 above AE-1024 (0.581), so a strictly validation-driven choice would have been Dup. We kept AE because the gap is tiny and AE matches the ECIR design. With Dup, v2 would score 0.602 on English test, essentially equal to v1 (0.603). The +0.013 of v2 over v1 should therefore be read as a best case.}
+
+\subsection{v1 and v2 in all three languages}
+\begin{table}[t]
+\centering
+\caption{Test Macro-F1 by language and training setting. ``ECIR MLP (val)'': the grid configuration chosen on validation; ``(test)'': best on test as in the paper (optimistic). Bold: best honestly selected model.}
+\label{tab:v2lang}
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{lccccc}
+\toprule
+Model & EN & AR orig. & AR dedup & ES orig. & ES dedup\\
+\midrule
+Majority vote & .595 & .726 & .726 & .574 & \textbf{.574}\\
+Votes (LR) & .594 & .715 & .715 & .551 & .491\\
+ECIR MLP (val) & .494 & \textbf{.955} & \textbf{.949} & -- & .455\\
+ECIR MLP (test) & .597 & .977 & .954 & .698 & .465\\
+v1 & .603 & .888 & .882 & .670 & .543\\
+v2 & \textbf{.616} & .913 & .897 & \textbf{.673} & .464\\
+\midrule
+v2 $-$ vote [CI] & \multicolumn{1}{c}{+.020} & +.187 & +.171 & +.099 & $-$.111\\
+ & {\tiny[$-$.001,.043]} & {\tiny[.154,.228]} & {\tiny[.138,.215]} & {\tiny[.063,.149]} & {\tiny[$-$.149,$-$.048]}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:v2lang} shows each model's strength. \textbf{English:} v2 is the best honestly selected model, and the MLP collapses. \textbf{Arabic:} the MLP remains best (0.955 / 0.949), but v2 is close behind (0.913 / 0.897) and gains about 0.18 over the vote. The Arabic gain comes from the claim and trace \emph{content}, not from the votes (votes-only LR is 0.715). \textbf{Spanish original:} v2 0.673, close to the paper's best-by-test MLP. \textbf{Spanish dedup} is a negative result: removing test-overlapping claims leaves only 60 True and 87 Conflicting training claims, and every learned model falls below the vote. With so few minority examples, the vote is the safer choice.
+
+\section{Stage 4c: A Strong LLM Reference, Gemini Decision-1}
+\label{sec:gemini}
+
+To see how far an embedding model is from an LLM that actually reads the evidence, we scored English claims with Gemini Decision-1 \cite{gemini2026decision}. This model returns calibrated probabilities for closed questions without generating text. We sent two requests per claim. \textbf{Request A} contained the claim and evidence only, with one question: True / False / Conflicting. \textbf{Request B} added all traces and asked 20 yes/no questions (``does trace $k$ reach the correct label?'') plus the verdict question, with the instruction to check the traces' numbers instead of counting their votes. Gold labels were never sent. Each prompt defines the three labels in numerical terms (``a key number, quantity, date, unit, change or comparison is wrong'', etc.). All 2{,}558 test claims and 1{,}600 validation claims were scored (only 1{,}259 training claims, a label-biased subset that we do not use).
+
+\begin{table}[t]
+\centering
+\caption{Gemini Decision-1 vs.\ our models, English. Gemini needs $\approx$36M input tokens ($\approx$14\,h at free-tier rate limits) for the test set. Our models need none.}
+\label{tab:gemini}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccc}
+\toprule
+System & LLM calls & Val F1 & Test F1\\
+\midrule
+Majority vote of 20 traces & 0 & .470 & .595\\
+v1 (votes + gate + PCA-64) & 0 & .568 & .603\\
+v2 (AE-1024 + gate + PCA-128) & 0 & .581 & .616\\
+\midrule
+Gemini, evidence only (A) & 1/claim & .464 & \textbf{.645}\\
+Gemini, after reading traces (B) & 1/claim & .455 & .618\\
+Vote weighted by Gemini trace scores & 1/claim & .471 & .597\\
+\midrule
+\multicolumn{4}{l}{\emph{Gemini trace scores as a ranker (test):}}\\
+\multicolumn{4}{l}{\quad AUROC .775 pooled, .623 within a claim;}\\
+\multicolumn{4}{l}{\quad Recall@5 .207 (dataset order .218, $p/n$ .255)}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:gemini} and Fig.~\ref{fig:models} give four findings.
+\begin{enumerate}
+\item \emph{Reading the evidence pays on test.} Gemini evidence-only (0.645) is 0.03 above v2 and above the leaderboard leader (0.615). This confirms Stage 3: part of the missing signal (for example, the Conflicting claims no trace detects) is in the evidence.
+\item \emph{The traces pull the LLM down.} Showing Gemini the 20 traces \emph{lowers} its score from 0.645 to 0.618, despite the instruction to check rather than count. The traces anchor the LLM, which then lands at almost exactly v2's level (0.618 vs.\ 0.616).
+\item \emph{On validation the LLM has no edge.} With short training-style evidence, Gemini (0.464) is at vote level (0.470) and far below v2 (0.581). Its advantage appears only when evidence is rich, as on test.
+\item \emph{An LLM trace score is not a good ranker.} Although the trace scores separate correct from incorrect traces overall (AUROC 0.775), inside a claim they barely do (0.623). As a ranker they reach Recall@5 0.207, below even the dataset order (0.218) and far below $p/n$ (0.255). This is the proposition of Section~\ref{sec:pn} in action: scoring traces one by one ignores group size.
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_models.pdf}
+\caption{English test Macro-F1 across the whole project. Gray: the ECIR MLP under honest (validation) and optimistic (test) selection. Orange: our zero-LLM-call classifiers. Green: Gemini Decision-1. Dotted: leaderboard \#1.}
+\label{fig:models}
+\end{figure}
+
+\section{Stage 5: How Many Traces Does a Claim Need?}
+\label{sec:budget}
+
+Every trace is one LLM call. If an easy claim is settled after two traces, the other eighteen are wasted. This section asks how verdict quality grows with the number of traces $K$, and whether a rule can decide, claim by claim, when to stop.
+
+\textbf{Protocol.} Traces are read in \emph{dataset order} (trace 1, then 2, \dots), which imitates a live system that generates traces one at a time. Two verdict makers are used: the \emph{vote} (plurality of the traces read so far, no training) and \emph{v2} (re-fitted for every $K$ on the first $K$ traces only, so a claim stopped at $K$ is judged by a model that has seen $K$ traces). Cost is the average number of traces read; quality is test Macro-F1, with paired bootstrap intervals against the 20-trace reference.\footnote{The v2 refit used for stopping (one seed, PCA basis fitted once on 512 components) scores 0.618 at $K=20$ in English, against 0.616 for the 3-seed mean in Table~\ref{tab:v2}.}
+
+\subsection{Quality vs.\ $K$}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_kcurve.pdf}
+\caption{Test Macro-F1 when every claim reads exactly its first $K$ traces (shaded: 95\% bootstrap interval). The vote (blue) is flat from $K=1$. v2 (orange) rises over the first 5 traces in English and Spanish and is flat afterwards. In Arabic, v2's lead comes from claim content, not from more traces.}
+\label{fig:kcurve}
+\end{figure*}
+
+Fig.~\ref{fig:kcurve} shows the curves. One English trace already agrees with the 20-trace vote on 92.7\% of claims, and no fixed $K$ differs significantly from $K=20$. For v2, the first 5 traces matter (EN 0.591$\rightarrow$0.614), then the curve is flat. The traces mostly agree with each other, so the useful question is not ``how many traces in general?'' but ``\emph{which} claims need more than one or two?''.
+
+\subsection{The six stopping rules}
+A stopping rule reads traces one at a time and, after each one, decides to stop or to read another. Notation: after $k$ traces, $a_k$ is the number of votes for the leading verdict, $b_k$ the number for the runner-up, $\ell_k$ the leading verdict, and $\hat p^{(k)}$ the v2 probabilities when refitted on $k$ traces. The rule stops at time $\hat K$ and outputs a verdict. If the rule never fires, it reads all 20.
+
+\textbf{1) Fixed $K$ (reference).} Always read $K$ traces: $\hat K=K$. With $K=20$ this is the \emph{reference} that every other rule is compared to.
+
+\textbf{2) Oracle (baseline).} With hindsight, stop at the first $k$ after which the answer never changes:
+\begin{equation}
+\hat K^\star=\min\{k:\ \ell_{k'}=\ell_{20}\ \ \forall\,k'\ge k\}.
+\end{equation}
+It needs all 20 traces to compute, so it is not usable in practice. It is the \emph{baseline} that shows the smallest possible cost for the 20-trace answer.
+
+\textbf{3) Lead by $m$.} Stop when the leader is $m$ votes ahead:
+\begin{equation}
+\hat K=\min\{k:\ a_k-b_k\ge m\},\qquad m\in\{2,3,4,5\}.
+\end{equation}
+This is simple, but it treats 4--0 and 9--5 the same, even though the second claim is clearly contested.
+
+\textbf{4) Beta stopping (Adaptive-Consistency \cite{aggarwal2023adaptive}).} Treat each new trace as a coin flip between the leader and the runner-up. Let $\theta$ be the unknown probability that a trace votes for the leader. If we kept sampling forever, the leader would win exactly when $\theta>0.5$. Starting from a flat prior, after $a$ leader votes and $b$ runner-up votes, Bayes' rule gives the posterior $\theta\sim\text{Beta}(a{+}1,b{+}1)$. The rule computes how much of that posterior lies above one half:
+\begin{equation}
+\text{conf}(a,b)=P(\theta>0.5\mid a,b)=1-I_{0.5}(a{+}1,\,b{+}1),
+\end{equation}
+where $I_x(\alpha,\beta)$ is the regularised incomplete Beta function (the Beta distribution's CDF). It stops at the first $k$ with $\text{conf}(a_k,b_k)>t$, for $t\in\{0.8,0.9,0.95,0.99\}$. \emph{Easy check:} with no dissent ($b=0$) the formula reduces to $1-0.5^{a+1}$, so $t=0.95$ needs 4 unanimous votes and $t=0.99$ needs 6. A tie always gives exactly 0.5, so the rule never stops on a tie. Fig.~\ref{fig:beta} shows the full table. A single dissenting vote is expensive: 4--0 stops at $t=0.95$, but 4--1 does not (0.891), and 6--1 is needed. Beta is therefore lenient on clean unanimity and strict on contested claims, which is the behaviour we want.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_beta.pdf}
+\caption{Beta-stopping confidence $1-I_{0.5}(a{+}1,b{+}1)$ for $a$ leader and $b$ runner-up votes. Boxed (bold) cells exceed $t=0.95$: the rule stops there.}
+\label{fig:beta}
+\end{figure}
+
+\textbf{5) Hybrid.} Beta decides \emph{when} to stop, and v2 decides \emph{what} to answer: stop at the Beta time $\hat K$ and output $\arg\max_c\hat p^{(\hat K)}_c$. This combines a cheap, training-free stopping signal with the stronger verdict maker.
+
+\textbf{6) Margin stopping.} Ask v2 how sure it is. With $\hat p^{(k)}_{(1)}$ and $\hat p^{(k)}_{(2)}$ the largest and second-largest class probabilities after $k$ traces,
+\begin{equation}
+\hat K=\min\{k:\ \hat p^{(k)}_{(1)}-\hat p^{(k)}_{(2)}\ge\tau\}.
+\end{equation}
+For example, $(0.90,0.07,0.03)$ has margin 0.83 (confident), while $(0.45,0.40,0.15)$ has margin 0.05 (unsure). The threshold $\tau$ is set \emph{without test labels}: we pool the validation margins over all $k$ and use their 20th--90th percentiles. Unlike Beta, the margin also sees the claim, the evidence gate and the trace content. A 2--1 vote can still give a confident classifier, and a unanimous vote can leave it unsure when long evidence makes unanimous True less trustworthy.
+
+\begin{table}[t]
+\centering
+\caption{The six stopping rules at a glance.}
+\label{tab:rules}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lp{3.0cm}cc}
+\toprule
+Rule & Stops when\dots & Signal & Training\\
+\midrule
+1 Fixed $K$ & after $K$ traces & none & no\\
+2 Oracle & answer never changes again & hindsight & --\\
+3 Lead by $m$ & $a_k-b_k\ge m$ & vote gap & no\\
+4 Beta & $1-I_{0.5}(a{+}1,b{+}1)>t$ & $a_k,b_k$ & no\\
+5 Hybrid & Beta time, v2 verdict & $a_k,b_k$ + v2 & yes\\
+6 Margin & $\hat p_{(1)}-\hat p_{(2)}\ge\tau$ & v2 probs. & yes\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Results}
+\begin{table}[t]
+\centering
+\caption{English test: the six rules. ``Traces'': average read per claim. $\Delta$: paired difference to the reference (vote or v2 at $K=20$) with 95\% interval. ``Agree'': share of claims with the same verdict as the reference.}
+\label{tab:stopEN}
+\footnotesize
+\setlength{\tabcolsep}{2.0pt}
+\begin{tabular}{lcccc}
+\toprule
+Rule (parameter) & Traces & F1 & $\Delta$ vs.\ ref.\ [CI] & Agree\\
+\midrule
+\multicolumn{5}{l}{\emph{Vote family (reference: vote, $K=20$, F1 .5953)}}\\
+1 Fixed $K=20$ (ref.) & 20.0 & .5953 & -- & 100\%\\
+1 Fixed $K=5$ & 5.0 & .5929 & $-$.002 [$-$.015, .011] & 95.9\%\\
+2 Oracle (baseline) & \textbf{1.8} & .5953 & 0 & 100\%\\
+3 Lead $m=3$ & 3.8 & .5983 & +.003 [$-$.004, .011] & 98.2\%\\
+3 Lead $m=4$ & 5.1 & .5977 & +.002 [$-$.002, .007] & 99.3\%\\
+4 Beta $t=0.90$ & 4.3 & .5968 & +.002 [$-$.003, .007] & 99.2\%\\
+4 Beta $t=0.95$ & 5.7 & .5958 & +.001 [$-$.000, .002] & \textbf{99.8\%}\\
+\midrule
+\multicolumn{5}{l}{\emph{Classifier family (reference: v2, $K=20$, F1 .6177)}}\\
+1 Fixed $K=20$ (ref.) & 20.0 & .6177 & -- & 100\%\\
+1 Fixed $K=5$ & 5.0 & .6139 & $-$.004 [$-$.017, .009] & 95.1\%\\
+2 Oracle (baseline) & \textbf{3.4} & .6177 & 0 & 100\%\\
+5 Hybrid $t=0.90$ & 4.3 & .6076 & $-$.010 [$-$.025, .006] & 94.5\%\\
+5 Hybrid $t=0.95$ & 5.7 & \textbf{.6160} & $-$.002 [$-$.013, .011] & 96.0\%\\
+6 Margin $\tau=0.22$ & 3.1 & .6116 & $-$.006 [$-$.018, .006] & 97.3\%\\
+6 Margin $\tau=0.36$ & 6.0 & .6134 & $-$.004 [$-$.012, .003] & 99.3\%\\
+6 Margin $\tau=0.57$ & 9.9 & .6162 & $-$.001 [$-$.005, .000] & 99.96\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_stopping.pdf}
+\vspace{2mm}
+\caption{Cost vs.\ quality of the six stopping rules (test, dataset order, log x-axis). Blue: vote family. Orange: v2 family. Green: hybrid. Stars: hindsight oracle. Every curve flattens by about 5 traces, and the adaptive rules sit at the 20-trace level with 3--4$\times$ fewer traces.}
+\label{fig:stopping}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{All languages: average traces read and test Macro-F1 (``traces / F1'') for representative settings of the six rules. Vote rules use no training, so they are identical for original and dedup data. Spanish dedup classifier numbers are unstable (v2 is below the vote there) and are shown only for completeness.}
+\label{tab:stopAll}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{l cccc cccc}
+\toprule
+ & \multicolumn{4}{c}{Vote family} & \multicolumn{4}{c}{v2 family}\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+Language & 1 Fixed $K{=}20$ & 2 Oracle & 3 Lead $m{=}4$ & 4 Beta $t{=}.95$ & 1 Fixed $K{=}20$ & 2 Oracle & 5 Hybrid $t{=}.95$ & 6 Margin ($q{=}0.4$)\\
+\midrule
+English & 20 / .5953 & 1.8 / .5953 & 5.1 / .5977 & 5.7 / .5958 & 20 / .6177 & 3.4 / .6177 & 5.7 / .6160 & 6.0 / .6134\\
+Arabic, original & 20 / .7260 & 2.2 / .7260 & 6.1 / .7316 & 6.7 / .7297 & 20 / .9151 & 2.3 / .9151 & 6.7 / .9168 & 4.1 / .9190\\
+Arabic, dedup & \multicolumn{4}{c}{(same as original)} & 20 / .9008 & 2.9 / .9008 & 6.7 / .9008 & 4.3 / .9068\\
+Spanish, original & 20 / .5742 & 1.9 / .5742 & 5.3 / .5749 & 6.0 / .5742 & 20 / .6818 & 4.6 / .6818 & 6.0 / .6751 & 4.4 / .6708\\
+Spanish, dedup & \multicolumn{4}{c}{(same as original)} & 20 / .4725 & 4.0 / .4725 & 6.0 / .4838 & 6.7 / .4878\\
+\midrule
+Saving at Beta $t{=}.95$ & \multicolumn{8}{l}{English 3.5$\times$, Arabic 3.0$\times$, Spanish 3.3$\times$; no significant loss in any language.}\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Tables~\ref{tab:stopEN}--\ref{tab:stopAll} and Fig.~\ref{fig:stopping} give the results:
+\begin{itemize}
+\item \textbf{Oracle (baseline).} The 20-trace vote is already fixed after 1.8--2.2 traces on average. The room for saving is large (about 10$\times$).
+\item \textbf{Beta stopping} at $t=0.95$ reproduces the 20-trace vote on 99.8\% of English claims with 5.7 traces (71\% saved, 3.5$\times$), and saves 3.0--3.3$\times$ in Arabic and Spanish with no significant loss.
+\item \textbf{Lead by $m$} reaches similar cost--quality points ($m=4$: 5.1 traces, 99.3\% agreement) but is a little less faithful at the same cost, because it ignores how many votes have already been cast.
+\item \textbf{Hybrid} keeps v2's advantage: 0.616 in English at 5.7 traces against 0.618 at 20, still above the 20-trace vote by 0.021. In Arabic it even slightly exceeds v2 at 20 traces (0.917 vs.\ 0.915).
+\item \textbf{Margin stopping} is as good as the hybrid, and cheaper in Arabic (4.1 traces for 0.919, the best Arabic v2 number). In English, a high $\tau$ reproduces v2 at 20 traces almost exactly (99.96\% agreement at 9.9 traces).
+\item Our savings (3--3.5$\times$ at $t=0.95$, 3.9--4.7$\times$ at $t=0.9$) are at the typical end of the 7.9$\times$ best case reported for Adaptive-Consistency \cite{aggarwal2023adaptive}. We measure Macro-F1 over 2--3 classes rather than accuracy, and we read pre-generated traces instead of sampling fresh ones.
+\end{itemize}
+
+\subsection{Does the reading order matter?}
+\label{sec:order}
+\begin{table}[t]
+\centering
+\caption{Reading order at Beta $t=0.95$: dataset (generation) order vs.\ $p/n$ ranked order. ``F1 @ traces''; $\Delta$: $p/n$ order vs.\ its own 20-trace reference.}
+\label{tab:order}
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{llccc}
+\toprule
+Language & Rule & Dataset order & $p/n$ order & $\Delta$ [CI]\\
+\midrule
+\multirow{2}{*}{English} & vote & .5958 @ 5.7 & .5823 @ 5.0 & $-$.013 [$-$.032, .006]\\
+ & hybrid & .6160 @ 5.7 & .5670 @ 5.0 & $-$.050 [$-$.068, $-$.033]\\
+\multirow{2}{*}{Arabic} & vote & .7297 @ 6.7 & .6885 @ 5.1 & $-$.037 [$-$.070, $-$.006]\\
+ & hybrid & .9168 @ 6.7 & .9210 @ 5.1 & +.006 [$-$.010, .022]\\
+\multirow{2}{*}{Spanish} & vote & .5742 @ 6.0 & .5470 @ 5.2 & $-$.027 [$-$.058, .004]\\
+ & hybrid & .6751 @ 6.0 & .6657 @ 5.2 & $-$.016 [$-$.048, .014]\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Could the $p/n$ ranking also be a better \emph{reading} order for stopping? Table~\ref{tab:order} says no. The $p/n$ order deliberately puts small minority groups first (Section~\ref{sec:pn}), so the first 2--4 traces often share a minority verdict. Beta then sees an early unanimous lead and stops on the wrong answer. The one Arabic ``gain'' is information leaking from the future: the $p/n$ order is computed from all 20 verdicts, so which trace comes first already encodes the full vote. For the same reason, $p/n$ reading saves no LLM calls. \emph{Lesson: the order that is optimal for Recall@5 is the wrong order for stopping. Use $p/n$ for display and generation order for budgets.}
+
+\subsection{Can the budget be predicted before generating traces?}
+A cheaper idea would be to decide the budget from the claim and evidence alone, before any LLM call. We grouped test claims by evidence depth (total words) and evidence diversity ($1-$ mean pairwise Jaccard overlap of the passages). In English and Spanish the oracle budget is 1.7--2.1 traces in \emph{every} group. Only Arabic shows an effect: claims in the shallowest third ($\le$111 words) need 2.9 traces vs.\ 1.6--2.1. Beta stopping already adapts to this without being told (8.0 vs.\ 6.0 traces read). A logistic-regression predictor of ``hard'' claims (vote changes after the first trace), using snippet count, evidence length, diversity, claim length and the count of numbers, reaches AUROC 0.49 (EN), 0.50 (ES) and 0.36 (AR), no better than chance. A policy that gives it 20 traces for its riskiest claims and 3 for the rest is no better than a random allocation at the same cost. \emph{Difficulty shows up in the traces themselves (whether they disagree), so the budget must be decided online.}
+
+\section{Discussion}
+
+\textbf{What the traces contain.} Across all stages, the vote distribution carries most of the signal: it drives the $p/n$ ranker, it is the anchor of v1/v2, and it settles within a few traces. Trace \emph{content} helps when it is gated by the regime (v1 vs.\ ``content without gate'') or when claims recur (Arabic). What the traces cannot provide is the information the LLM missed. For English Conflicting claims that no trace detects, only reading the evidence helps, which is exactly where Gemini's evidence-only request gains.
+
+\textbf{Embeddings vs.\ an LLM judge.} With zero LLM calls, v2 matches Gemini \emph{after} it reads the traces (0.616 vs.\ 0.618) and is 0.03 behind Gemini reading only the evidence. Gemini costs about 36M tokens for the test set. Combined with Beta stopping, our pipeline needs about 6 traces instead of 20 for the \emph{same} verdict quality.
+
+\textbf{Honest selection matters more than model size.} The single most important methodological lesson is that the ECIR verifier's English number did not survive validation-based selection (0.597 $\rightarrow$ 0.494), while a small linear model did. Under distribution shift, a model's robustness counts for more than its capacity.
+
+\subsection{Threats to validity}
+\emph{Internal.} Shift weighting in the ranker and the AE choice in v2 involved decisions made after seeing results; we report the alternatives (Table~\ref{tab:recall}, honesty note in Section~\ref{sec:v2}). Gemini numbers are point estimates (predictions were scored on Kaggle, without paired bootstrap against v2). \emph{External.} Traces were pre-generated by one LLM per language and read in a fixed order, so the independence assumption behind Beta stopping holds only approximately. Savings are measured in traces read, not in tokens or wall-clock time. \emph{Statistical.} Arabic has 511 test rows (395 unique claims), so differences under about 0.02 are within noise. The original Arabic/Spanish settings contain train--test overlap; the dedup columns should be cited next to them.
+
+\section{Conclusion and Future Work}
+We set out to learn how much can be extracted from an LLM's reasoning traces without calling an LLM again. (1) \emph{Ranking:} Recall@5 is maximised by ordering verdict groups by $p_v/n_v$; this rule reaches 90--99.8\% of the oracle and is above the leaderboard leader in all three languages, while per-trace scorers, including an LLM, cannot reach it. (2) \emph{Verdicts:} the English test set lives in another regime, which defeated the ECIR MLP under honest selection. A shift-aware linear classifier (v1) and its ablation-driven successor (v2) give 0.616 in English, 0.913/0.897 in Arabic and 0.673 in Spanish with zero LLM calls, close to an LLM decision model that reads the traces (0.618). (3) \emph{Budget:} the 20-trace answer is settled after about 2 traces with hindsight. Beta stopping and the hybrid recover it with about 6 (3--3.5$\times$ fewer LLM calls) at no significant loss, and the budget cannot be predicted offline from the evidence.
+
+\textbf{Next steps.} (i) A live run that samples traces one at a time (our Claude-API pilot on CLEF 2025 claims) to measure real token savings and test Beta's independence assumption. (ii) Feeding Gemini's evidence-only probability into v2 as a feature for the claims where the traces disagree. (iii) Evidence-grounded checking of the numbers inside each trace, to recover the Conflicting claims no trace detects. (iv) Closing the gap between Beta ($\approx$6 traces) and the oracle ($\approx$2) with a better early signal, such as the classifier margin after the first trace.
+
+\section*{Acknowledgment}
+The author thanks the organisers of the CLEF CheckThat!\ Lab for the Task~2 data and scorer, and Kaggle for the GPU sessions used for embedding.
+
+\begin{thebibliography}{99}\footnotesize
+\bibitem{sagara2009} N.~Sagara, ``Consumer understanding and use of numeric information in product claims,'' Ph.D. dissertation, Univ. of Oregon, 2009.
+\bibitem{venktesh2024quantemp} V.~Venktesh, A.~Anand, A.~Anand, and V.~Setty, ``QuanTemp: A real-world open-domain benchmark for fact-checking numerical claims,'' in \emph{Proc. SIGIR}, 2024, pp. 650--660.
+\bibitem{thorne2018fever} J.~Thorne, A.~Vlachos, C.~Christodoulopoulos, and A.~Mittal, ``FEVER: A large-scale dataset for fact extraction and VERification,'' in \emph{Proc. NAACL-HLT}, 2018, pp. 809--819.
+\bibitem{guo2022survey} Z.~Guo, M.~Schlichtkrull, and A.~Vlachos, ``A survey on automated fact-checking,'' \emph{TACL}, vol.~10, pp. 178--206, 2022.
+\bibitem{wei2022cot} J.~Wei \emph{et al.}, ``Chain-of-thought prompting elicits reasoning in large language models,'' in \emph{Proc. NeurIPS}, 2022.
+\bibitem{wang2023sc} X.~Wang \emph{et al.}, ``Self-consistency improves chain of thought reasoning in language models,'' in \emph{Proc. ICLR}, 2023.
+\bibitem{cobbe2021verifiers} K.~Cobbe \emph{et al.}, ``Training verifiers to solve math word problems,'' arXiv:2110.14168, 2021.
+\bibitem{lightman2024verify} H.~Lightman \emph{et al.}, ``Let's verify step by step,'' in \emph{Proc. ICLR}, 2024.
+\bibitem{zheng2023judge} L.~Zheng \emph{et al.}, ``Judging LLM-as-a-judge with MT-Bench and Chatbot Arena,'' in \emph{Proc. NeurIPS Datasets and Benchmarks}, 2023.
+\bibitem{clef2026overview} V.~Venktesh, V.~Setty, P.~Chungkham, A.~Anand, and F.~Alam, ``Overview of the CLEF-2026 CheckThat! Lab Task 2 on fact-checking numerical claims,'' in \emph{Working Notes of CLEF 2026}, CEUR-WS vol. 4283, pp. 818--828, 2026.
+\bibitem{clef2026lab} J.~M.~Stru{\ss} \emph{et al.}, ``The CLEF-2026 CheckThat! lab: Advancing multilingual fact-checking,'' arXiv:2602.09516, 2026.
+\bibitem{wang2025ranked} W.~Wang, Y.~Wang, and H.~Huang, ``Ranked voting based self-consistency of large language models,'' in \emph{Findings of ACL}, 2025.
+\bibitem{gipplab2026} A.~R.~Khawaja and A.~M.~Lehavi, ``GippLab at CheckThat! 2026: Multilingual numerical claim verification with QLoRA trace scoring,'' in \emph{Working Notes of CLEF 2026}, CEUR-WS vol. 4283, pp. 1061--1075, 2026.
+\bibitem{verifind2026} D.~Zhang \emph{et al.}, ``VeriFind at CheckThat! 2026: Enhancing numerical claim verification via fine-tuned LLMs,'' in \emph{Working Notes of CLEF 2026}, CEUR-WS vol. 4283, pp. 1361--1369, 2026.
+\bibitem{checkmates2026} H.~Ghanem, M.~Bassem, M.~Torki, and N.~El-Makky, ``CheckMates at CheckThat! 2026: Combining ranking models and LLM judges for numerical reasoning trace verification,'' in \emph{Working Notes of CLEF 2026}, CEUR-WS vol. 4283, pp. 998--1009, 2026.
+\bibitem{dsgt2026} S.~Sinha and S.~Shrestha, ``DS@GT ARC at CheckThat! 2026: LLM-based trace ranking and grouped reward modeling for multilingual numerical claim verification,'' in \emph{Working Notes of CLEF 2026}, CEUR-WS vol. 4283, pp. 1259--1268, 2026.
+\bibitem{robertson1977prp} S.~E.~Robertson, ``The probability ranking principle in IR,'' \emph{J. Documentation}, vol.~33, no.~4, pp. 294--304, 1977.
+\bibitem{gordon1992prp} M.~D.~Gordon and P.~Lenk, ``When is the probability ranking principle suboptimal?'' \emph{JASIS}, vol.~43, no.~1, pp. 1--14, 1992.
+\bibitem{chen2006lessismore} H.~Chen and D.~R.~Karger, ``Less is more: Probabilistic models for retrieving fewer relevant documents,'' in \emph{Proc. SIGIR}, 2006, pp. 429--436.
+\bibitem{wang2009portfolio} J.~Wang and J.~Zhu, ``Portfolio theory of information retrieval,'' in \emph{Proc. SIGIR}, 2009, pp. 115--122.
+\bibitem{cossock2008subset} D.~Cossock and T.~Zhang, ``Statistical analysis of Bayes optimal subset ranking,'' \emph{IEEE Trans. Inf. Theory}, vol.~54, no.~11, pp. 5140--5154, 2008.
+\bibitem{xia2009topk} F.~Xia, T.-Y.~Liu, and H.~Li, ``Statistical consistency of top-k ranking,'' in \emph{Proc. NeurIPS}, 2009.
+\bibitem{aggarwal2023adaptive} P.~Aggarwal, A.~Madaan, Y.~Yang, and Mausam, ``Let's sample step by step: Adaptive-Consistency for efficient reasoning and coding with LLMs,'' in \emph{Proc. EMNLP}, 2023, pp. 12375--12396.
+\bibitem{shimodaira2000} H.~Shimodaira, ``Improving predictive inference under covariate shift by weighting the log-likelihood function,'' \emph{J. Statistical Planning and Inference}, vol.~90, no.~2, pp. 227--244, 2000.
+\bibitem{saerens2002} M.~Saerens, P.~Latinne, and C.~Decaestecker, ``Adjusting the outputs of a classifier to new a priori probabilities,'' \emph{Neural Computation}, vol.~14, no.~1, pp. 21--41, 2002.
+\bibitem{xiao2023cpack} S.~Xiao, Z.~Liu, P.~Zhang, and N.~Muennighoff, ``C-Pack: Packaged resources to advance general Chinese embedding,'' arXiv:2309.07597, 2023.
+\bibitem{qwen3emb} Y.~Zhang \emph{et al.}, ``Qwen3 Embedding: Advancing text embedding and reranking through foundation models,'' arXiv:2506.05176, 2025.
+\bibitem{bahdanau2015} D.~Bahdanau, K.~Cho, and Y.~Bengio, ``Neural machine translation by jointly learning to align and translate,'' in \emph{Proc. ICLR}, 2015.
+\bibitem{gemini2026decision} Google, ``Gemini Decision-1 and the Decisions API,'' Gemini API documentation, 2026.
+\bibitem{efron1993bootstrap} B.~Efron and R.~J.~Tibshirani, \emph{An Introduction to the Bootstrap}. Chapman \& Hall, 1993.
+\end{thebibliography}
+
+\appendix
+\subsection{Notation summary}
+\begin{center}
+\footnotesize
+\begin{tabular}{>{\centering\arraybackslash}p{1.1cm}p{6.4cm}}
+\toprule
+Symbol & Meaning\\
+\midrule
+$c,E,T$ & claim, evidence passages, reasoning traces\\
+$v_j$, $y$ & verdict of trace $j$; gold label\\
+$e_c,e_j,\bar e_t$ & claim, trace and mean-trace embeddings (Qwen3-Emb-8B)\\
+$n_v,k_v,p_v$ & group size, top-5 slots, probability of verdict $v$ (Sec.~\ref{sec:pn})\\
+$s_v,H,s_\text{max}$ & vote share, vote entropy, majority share (Sec.~\ref{sec:v1})\\
+$w$, $z$ & evidence words; standardised log evidence length (gate)\\
+$a_k,b_k,\ell_k$ & leader votes, runner-up votes, leader after $k$ traces\\
+$t$, $m$, $\tau$ & Beta threshold, lead size, margin threshold\\
+$\hat K$, $\hat K^\star$ & traces read by a rule; oracle traces\\
+$I_x(\alpha,\beta)$ & regularised incomplete Beta function\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Reproducibility}
+All numbers come from the scripts below (repository paths) and the CSV files they write to \texttt{results/}.
+\begin{itemize}\footnotesize
+\item Ranking: \texttt{task 2/trace\_ranking/rank\_traces.py}
+\item v1: \texttt{my\_scripts/shift\_aware\_classifier\_english.py}
+\item v2: \texttt{shift\_aware\_classifier\_v2\_english.py}, \texttt{shift\_aware\_v2\_arabic\_spanish.py}
+\item Stopping rules: \texttt{adaptive\_stopping\_all\_languages.py} (\texttt{-{}-pn} for $p/n$ order)
+\item Evidence and budget prediction: \texttt{trace\_budget\_evidence.py}
+\item Gemini: \texttt{gemini-decision-1-trace-scoring.ipynb}
+\end{itemize}
+All v1/v2 and stopping experiments run on CPU and are deterministic, except the AE/Proj blocks (3 seeds).
+
+\end{document}

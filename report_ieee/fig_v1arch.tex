@@ -1,0 +1,70 @@
+% Architecture of v1: one embedding pass, (i) trace-aggregation MLP verifier, (ii) p/n trace ranker. Included by report.tex.
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  blk/.style={draw=ink2, rounded corners=2pt, align=center, inner sep=3pt, fill=white},
+  inp/.style={blk, fill=gray!12, text width=2.1cm},
+  ext/.style={blk, fill=gray!4, text width=2.7cm},
+  trc/.style={blk, fill=cblue!10, draw=cblue, text width=3.6cm},
+  vst/.style={blk, fill=corange!10, draw=corange, text width=3.6cm},
+  cla/.style={blk, fill=caqua!10, draw=caqua!80!black, text width=3.6cm},
+  mdl/.style={blk, fill=boxbg, draw=ink2, text width=2.6cm},
+  outp/.style={blk, fill=ink2!10, draw=ink2, text width=2.0cm},
+  grp/.style={draw=ink2!60, dashed, rounded corners=4pt, inner sep=6pt},
+  glab/.style={font=\footnotesize\bfseries, text=ink2, anchor=south west, inner sep=2pt},
+  arr/.style={-{Stealth[length=4pt]}, ink2, semithick}]
+% ---------------- inputs ----------------
+\node[inp] (c) at (1.15,4.0) {\textbf{Claim} $c$};
+\node[inp] (T) at (1.15,1.6) {\textbf{Traces}\\ $t_1,\dots,t_n$, each ending in a verdict $v_j$};
+\node[inp, dashed, draw=ink2!50, fill=gray!3, text=ink2!80] (E) at (1.15,-1.0) {\textbf{Evidence} $E$\\ {\scriptsize not used by v1}};
+% ---------------- one embedding pass + verdict parser ----------------
+\node[ext] (ec) at (4.55,4.0) {Qwen3-Embedding-8B\\[3pt] (frozen)\ \ $e_c\in\mathbb{R}^{4096}$};
+\node[ext] (ej) at (4.55,2.2) {same encoder, one vector per trace: $e_1,\dots,e_N$\\[1pt] {\scriptsize zero-padded to $N{=}20$, mask $m_j\in\{0,1\}$}};
+\node[ext] (cnt) at (4.55,0.0) {verdict parser\\[2pt] counts $n_\text{T},\,n_\text{F},\,n_\text{C}$};
+% ---------------- verifier inputs ----------------
+\node[cla] (CL) at (8.75,4.0) {\textbf{Claim vector} $e_c$ [4{,}096]};
+\node[trc] (ATT) at (8.75,2.75) {\textbf{Attention pooling} [4{,}096]\\[2pt] $\alpha_j\propto m_j\,e^{\,w^\top\!\tanh(Ve_j+b)}$\\[2pt] $h_\text{att}=\sum_j\alpha_j e_j$};
+\node[trc] (DIS) at (8.75,1.3) {\textbf{Disagreement} [4{,}096]\\[1pt] $h_\text{dis}$ = masked std.\ of the $e_j$, per dimension};
+\node[vst] (VS) at (8.75,-0.05) {\textbf{Verdict statistics} $s$ [7]\\[1pt] widened to $\phi(s)$ [1{,}024]\\ {\scriptsize by Dup, AE or Proj}};
+% ---------------- verifier ----------------
+\node[mdl, text width=1.7cm, minimum height=4.95cm] (X) at (11.95,1.9) {concatenate\\[3pt] $[e_c;\,h_\text{att};$\\ $h_\text{dis};\,\phi(s)]$\\[3pt] $\in\mathbb{R}^{13{,}312}$};
+\node[mdl] (MLP) at (14.65,1.9) {\textbf{MLP verifier}\\[2pt] $512\to256\to128$\\ batch norm, ReLU, dropout 0.3\\[2pt] class-weighted cross-entropy, Adam\\[2pt] softmax $\Rightarrow\hat p$};
+\node[outp] (Y) at (17.55,1.9) {\textbf{Verdict}\\[3pt] $\hat y=\arg\max_c\hat p_c$\\[1pt] {\scriptsize True, False or Conflicting}};
+% ---------------- ranker lane ----------------
+\node[vst] (RF) at (8.75,-2.65) {\textbf{Ranker features}\\[1pt] per verdict: $n_v/n$,\ $\log(1{+}n_v)$,\ $\mathbf{1}[n_v{=}0]$\\ + CV-selected blocks: PCA-32 of $e_c$, kNN labels};
+\node[mdl, text width=1.9cm] (RL) at (12.1,-2.65) {multinomial LR\\ + claim memory\\[2pt] $\Rightarrow\hat p_v$};
+\node[mdl, text width=2.2cm, fill=cblue!6, draw=cblue] (SL) at (14.75,-2.65) {\textbf{$p/n$ rule}\\[1pt] fill the 5 slots by decreasing $\hat p_v/n_v$};
+\node[outp] (TOP) at (17.55,-2.65) {\textbf{Top-5 traces}\\[1pt] {\scriptsize centroid order inside a group}};
+% ---------------- arrows ----------------
+\draw[arr] (c) -- (ec);
+\draw[arr] (T.east) -- ++(0.35,0) |- (ej.west);
+\draw[arr] (T.east) -- ++(0.35,0) |- (cnt.west);
+\draw[arr] (ec) -- (CL);
+\draw[arr] (ej.east) -- ++(0.4,0) |- (ATT.west);
+\draw[arr] (ej.east) -- ++(0.4,0) |- (DIS.west);
+\draw[arr] (cnt) -- (VS);
+\draw[arr] (CL.east) -- (CL.east -| X.west);
+\draw[arr] (ATT.east) -- (ATT.east -| X.west);
+\draw[arr] (DIS.east) -- (DIS.east -| X.west);
+\draw[arr] (VS.east) -- (VS.east -| X.west);
+\draw[arr] (X) -- (MLP);
+\draw[arr] (MLP) -- (Y);
+\draw[arr] (cnt.south) |- node[pos=0.75, above, font=\scriptsize]{counts $n_v$} (RF.west);
+\draw[arr] (RF) -- (RL);
+\draw[arr] (RL) -- (SL);
+\draw[arr] (SL) -- (TOP);
+% ---------------- groups ----------------
+\begin{scope}[on background layer]
+\node[grp, fit=(c)(T)(E)(ec)(cnt)] (g0) {};
+\node[grp, draw=corange!70, fit=(CL)(VS)(X)(MLP)(Y)] (g1) {};
+\node[grp, draw=cblue!70, fit=(RF)(RL)(SL)(TOP)] (g2) {};
+\end{scope}
+\node[glab] at (g0.north west) {Inputs and one embedding pass};
+\node[glab] at (g1.north west) {(i) Verdict classifier: trace-aggregation MLP (Section IV)};
+\node[glab] at (g2.north west) {(ii) Trace ranker (Section V)};
+\end{tikzpicture}}
+\caption{Architecture of v1. The claim and every trace are embedded once by a frozen encoder, and the same vectors serve two components. \textbf{(i) Verifier:} the claim vector (green), an attention-pooled trace vector and a disagreement vector (blue), and the widened verdict statistics (orange) are concatenated into 13{,}312 numbers and classified by an MLP. \textbf{(ii) Ranker:} a separate count-based model estimates how likely each verdict is to be correct, and the five display slots go to verdict groups by $\hat p_v/n_v$. Numbers in brackets are block sizes. No LLM is called; the evidence passages are not used.}
+\label{fig:v1arch}
+\end{figure*}
