@@ -1,4 +1,4 @@
-% Architecture of v1: one embedding pass, (i) trace-aggregation MLP verifier, (ii) p/n trace ranker. Included by report.tex.
+% Architecture of the pipeline: one embedding pass, a p/n trace ranker and a trace-aggregation MLP verifier. Included by report.tex.
 \begin{figure*}[t]
 \centering
 \resizebox{\textwidth}{!}{%
@@ -18,7 +18,7 @@
 % ---------------- inputs ----------------
 \node[inp] (c) at (1.15,4.0) {\textbf{Claim} $c$};
 \node[inp] (T) at (1.15,1.6) {\textbf{Traces}\\ $t_1,\dots,t_n$, each ending in a verdict $v_j$};
-\node[inp, dashed, draw=ink2!50, fill=gray!3, text=ink2!80] (E) at (1.15,-1.0) {\textbf{Evidence} $E$\\ {\scriptsize not used by v1}};
+\node[inp, dashed, draw=ink2!50, fill=gray!3, text=ink2!80] (E) at (1.15,-1.0) {\textbf{Evidence} $E$\\ {\scriptsize not used}};
 % ---------------- one embedding pass + verdict parser ----------------
 \node[ext] (ec) at (4.55,4.0) {Qwen3-Embedding-8B\\[3pt] (frozen)\ \ $e_c\in\mathbb{R}^{4096}$};
 \node[ext] (ej) at (4.55,2.2) {same encoder, one vector per trace: $e_1,\dots,e_N$\\[1pt] {\scriptsize zero-padded to $N{=}20$, mask $m_j\in\{0,1\}$}};
@@ -62,9 +62,9 @@
 \node[grp, draw=cblue!70, fit=(RF)(RL)(SL)(TOP)] (g2) {};
 \end{scope}
 \node[glab] at (g0.north west) {Inputs and one embedding pass};
-\node[glab] at (g1.north west) {(i) Verdict classifier: trace-aggregation MLP (Section IV)};
-\node[glab] at (g2.north west) {(ii) Trace ranker (Section V)};
+\node[glab] at (g1.north west) {Output B, the verdict: trace-aggregation MLP verifier (Section~\ref{sec:mlp})};
+\node[glab] at (g2.north west) {Output A, the ranked traces: $p/n$ ranker (Section~\ref{sec:pn})};
 \end{tikzpicture}}
-\caption{Architecture of v1. The claim and every trace are embedded once by a frozen encoder, and the same vectors serve two components. \textbf{(i) Verifier:} the claim vector (green), an attention-pooled trace vector and a disagreement vector (blue), and the widened verdict statistics (orange) are concatenated into 13{,}312 numbers and classified by an MLP. \textbf{(ii) Ranker:} a separate count-based model estimates how likely each verdict is to be correct, and the five display slots go to verdict groups by $\hat p_v/n_v$. Numbers in brackets are block sizes. No LLM is called; the evidence passages are not used.}
+\caption{The pipeline. The claim and every trace are embedded once by a frozen encoder, and the same vectors serve both outputs. \textbf{Ranker (output A):} a count-based label model estimates how likely each verdict is to be correct, and the five display slots go to verdict groups by $\hat p_v/n_v$. \textbf{Verifier (output B):} the claim vector (green), an attention-pooled trace vector and a disagreement vector (blue), and the widened verdict statistics (orange) are concatenated into 13{,}312 numbers and classified by an MLP. Numbers in brackets are block sizes. No LLM is called; the evidence passages are not used.}
 \label{fig:v1arch}
 \end{figure*}
